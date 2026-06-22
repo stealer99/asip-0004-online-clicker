@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Stress Clicker</title>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --accent: #ff5a5f;
+      --accent-dark: #d63f44;
+      --text: #e8e8ea;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      overflow: hidden;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+    /* Wrapper takes the shake transform so the button keeps its own bounce. */
+    .stage {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 36px;
+      will-change: transform;
+    }
+    .count {
+      font-size: clamp(48px, 12vw, 120px);
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -2px;
+      will-change: transform;
+    }
+    .label {
+      margin-top: -28px;
+      font-size: 13px;
+      letter-spacing: 3px;
+      text-transform: uppercase;
+      color: #8a8d94;
+      height: 16px;
+    }
+    .combo { color: var(--accent); font-weight: 700; }
+    .button {
+      position: relative;
+      width: clamp(170px, 46vw, 270px);
+      height: clamp(170px, 46vw, 270px);
+      border-radius: 50%;
+      border: none;
+      background: radial-gradient(circle at 35% 30%, var(--accent), var(--accent-dark));
+      box-shadow: 0 16px 40px rgba(214, 63, 68, 0.45), inset 0 -8px 20px rgba(0, 0, 0, 0.25);
+      color: #fff;
+      font-size: 22px;
+      font-weight: 800;
+      letter-spacing: 2px;
+      cursor: pointer;
+      touch-action: manipulation;
+      will-change: transform;
+    }
+    .hint {
+      position: fixed;
+      bottom: 24px;
+      font-size: 12px;
+      color: #5a5d64;
+    }
+    /* Click-point effects live in a fixed overlay so they never affect layout. */
+    .fx { position: fixed; pointer-events: none; left: 0; top: 0; }
+    .ring {
+      position: fixed;
+      border: 3px solid var(--accent);
+      border-radius: 50%;
+      pointer-events: none;
+      transform: translate(-50%, -50%);
+      animation: ring 0.45s ease-out forwards;
+    }
+    @keyframes ring {
+      from { width: 0; height: 0; opacity: 0.8; }
+      to { width: 220px; height: 220px; opacity: 0; }
+    }
+    .particle {
+      position: fixed;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      pointer-events: none;
+      will-change: transform, opacity;
+    }
+  </style>
+</head>
+<body>
+  <div class="stage" id="stage">
+    <div id="count" class="count">0</div>
+    <div id="label" class="label">Clicks</div>
+    <button id="button" class="button">CLICK</button>
+  </div>
+  <div class="hint">Smash the button to release some stress</div>
+
+  <script>
+    (function () {
+      var count = 0;
+      var stage = document.getElementById("stage");
+      var countEl = document.getElementById("count");
+      var labelEl = document.getElementById("label");
+      var button = document.getElementById("button");
+
+      // Combo state: rapid clicks within the window escalate pitch and color.
+      var combo = 0;
+      var lastClickAt = -1e9;
+      var clock = 0; // monotonic counter; avoids Date.now (unavailable here).
+      var COMBO_WINDOW = 22; // frames-ish; reset combo after this many idle ticks.
+
+      var PALETTE = ["#ff5a5f", "#ffd166", "#06d6a0", "#4cc9f0", "#f72585", "#ffffff"];
+
+      var audioCtx = null;
+      function getCtx() {
+        if (!audioCtx) {
+          var Ctx = window.AudioContext || window.webkitAudioContext;
+          if (Ctx) audioCtx = new Ctx();
+        }
+        return audioCtx;
+      }
+
+      // Punchy synthesized click: a pitched body + a short noise transient.
+      function playClickSound(intensity) {
+        var ctx = getCtx();
+        if (!ctx) return;
+        var now = ctx.currentTime;
+        var pitch = 360 + Math.min(intensity, 20) * 28; // rises with combo
+
+        var osc = ctx.createOscillator();
+        var oscGain = ctx.createGain();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(pitch, now);
+        osc.frequency.exponentialRampToValueAtTime(pitch * 0.4, now + 0.09);
+        oscGain.gain.setValueAtTime(0.0001, now);
+        oscGain.gain.exponentialRampToValueAtTime(0.35, now + 0.004);
+        oscGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.13);
+        osc.connect(oscGain).connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.14);
+
+        // Noise transient for the "thock" attack.
+        var len = Math.floor(ctx.sampleRate * 0.05);
+        var buf = ctx.createBuffer(1, len, ctx.sampleRate);
+        var data = buf.getChannelData(0);
+        for (var i = 0; i < len; i++) {
+          data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+        }
+        var noise = ctx.createBufferSource();
+        noise.buffer = buf;
+        var noiseGain = ctx.createGain();
+        noiseGain.gain.setValueAtTime(0.25, now);
+        noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.05);
+        noise.connect(noiseGain).connect(ctx.destination);
+        noise.start(now);
+      }
+
+      function spawnRing(x, y, color) {
+        var ring = document.createElement("div");
+        ring.className = "ring";
+        ring.style.left = x + "px";
+        ring.style.top = y + "px";
+        ring.style.borderColor = color;
+        document.body.appendChild(ring);
+        setTimeout(function () { ring.remove(); }, 450);
+      }
+
+      function spawnParticles(x, y, amount) {
+        for (var i = 0; i < amount; i++) {
+          var p = document.createElement("div");
+          p.className = "particle";
+          p.style.background = PALETTE[(Math.random() * PALETTE.length) | 0];
+          p.style.left = x + "px";
+          p.style.top = y + "px";
+          document.body.appendChild(p);
+
+          var angle = Math.random() * Math.PI * 2;
+          var speed = 60 + Math.random() * 90;
+          var dx = Math.cos(angle) * speed;
+          var dy = Math.sin(angle) * speed - 40; // bias upward
+          (function (el, dx, dy) {
+            el.animate(
+              [
+                { transform: "translate(-50%, -50%) translate(0, 0) scale(1)", opacity: 1 },
+                { transform: "translate(-50%, -50%) translate(" + dx + "px, " + (dy + 90) + "px) scale(0.3)", opacity: 0 }
+              ],
+              { duration: 600 + Math.random() * 200, easing: "cubic-bezier(.2,.7,.3,1)" }
+            );
+          })(p, dx, dy);
+          setTimeout((function (el) { return function () { el.remove(); }; })(p), 820);
+        }
+      }
+
+      function punch(el, scale) {
+        // Squash-and-stretch via the Web Animations API (overshoot bounce).
+        el.animate(
+          [
+            { transform: "scale(1)" },
+            { transform: "scale(" + scale + ")" },
+            { transform: "scale(1)" }
+          ],
+          { duration: 220, easing: "cubic-bezier(.34,1.56,.64,1)" }
+        );
+      }
+
+      function shake() {
+        stage.animate(
+          [
+            { transform: "translate(0,0)" },
+            { transform: "translate(-4px, 2px)" },
+            { transform: "translate(3px, -3px)" },
+            { transform: "translate(0,0)" }
+          ],
+          { duration: 90, easing: "ease-out" }
+        );
+      }
+
+      function handleClick(x, y) {
+        count += 1;
+        countEl.textContent = count;
+
+        // Combo tracking.
+        if (clock - lastClickAt <= COMBO_WINDOW) {
+          combo += 1;
+        } else {
+          combo = 1;
+        }
+        lastClickAt = clock;
+
+        if (combo >= 2) {
+          labelEl.textContent = "Combo x" + combo;
+          labelEl.classList.add("combo");
+        } else {
+          labelEl.textContent = "Clicks";
+          labelEl.classList.remove("combo");
+        }
+
+        var color = PALETTE[Math.min(combo - 1, PALETTE.length - 1)];
+
+        playClickSound(combo);
+        punch(button, 0.86);
+        punch(countEl, 1.18);
+        shake();
+        spawnRing(x, y, color);
+        spawnParticles(x, y, Math.min(8 + combo * 2, 24));
+
+        if (navigator.vibrate) navigator.vibrate(12);
+      }
+
+      // Drive the combo clock; reset the label once the streak goes idle.
+      function tick() {
+        clock += 1;
+        if (combo > 0 && clock - lastClickAt > COMBO_WINDOW) {
+          combo = 0;
+          labelEl.textContent = "Clicks";
+          labelEl.classList.remove("combo");
+        }
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+
+      button.addEventListener("pointerdown", function (e) {
+        handleClick(e.clientX, e.clientY);
+      });
+
+      button.addEventListener("keydown", function (e) {
+        if (e.repeat) return;
+        if (e.code === "Space" || e.code === "Enter") {
+          e.preventDefault();
+          var rect = button.getBoundingClientRect();
+          handleClick(rect.left + rect.width / 2, rect.top + rect.height / 2);
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
